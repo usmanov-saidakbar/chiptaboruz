@@ -17,6 +17,7 @@ BASE = 'https://eticket.uzrailpass.uz'
 BOOKING = BASE + '/uz/pages/trains-page'
 CONTACT = 'https://t.me/usmanov_saidakbar'
 PACKAGES = {'day': (10, 1), 'month': (100, 30)}
+FREE_FAST_USERNAMES = {'usmanov_saidakbar', 'doksbroo'}
 TZ = timezone(timedelta(hours=5), 'Asia/Tashkent')
 STATIONS = {
     '2900000': 'Toshkent', '2900700': 'Samarqand', '2900800': 'Buxoro',
@@ -132,6 +133,10 @@ class Store:
             self.db.execute('ALTER TABLE users ADD COLUMN premium_until REAL NOT NULL DEFAULT 0')
         if 'language' not in columns:
             self.db.execute("ALTER TABLE users ADD COLUMN language TEXT NOT NULL DEFAULT 'en'")
+        if 'free_fast' not in columns:
+            self.db.execute('ALTER TABLE users ADD COLUMN free_fast INTEGER NOT NULL DEFAULT 0')
+        if 'notify_mode' not in columns:
+            self.db.execute("ALTER TABLE users ADD COLUMN notify_mode TEXT NOT NULL DEFAULT 'all'")
         self.db.commit()
 
     def user(self, uid):
@@ -141,8 +146,29 @@ class Store:
 
     def premium(self, uid):
         with self.lock:
-            row = self.db.execute('SELECT premium, premium_until FROM users WHERE id=?', (uid,)).fetchone()
-            return bool(row and (row['premium'] or row['premium_until'] > time.time()))
+            row = self.db.execute('SELECT premium, premium_until, free_fast FROM users WHERE id=?', (uid,)).fetchone()
+            return bool(row and (row['premium'] or row['free_fast'] or row['premium_until'] > time.time()))
+
+    def free_fast(self, uid):
+        with self.lock:
+            row = self.db.execute('SELECT free_fast FROM users WHERE id=?', (uid,)).fetchone()
+            return bool(row and row['free_fast'])
+
+    def set_free_fast(self, uid, enabled):
+        with self.lock:
+            self.user(uid)
+            row = self.db.execute('SELECT free_fast FROM users WHERE id=?', (uid,)).fetchone()
+            if bool(row['free_fast']) != enabled:
+                self.db.execute('UPDATE users SET free_fast=? WHERE id=?', (int(enabled), uid))
+                self.db.execute('UPDATE watches SET next_check=0 WHERE user_id=?', (uid,))
+                self.db.commit()
+
+    def set_notify_mode(self, uid, mode):
+        if mode not in ('all', 'tickets'): raise ValueError('Unsupported notification mode')
+        with self.lock:
+            self.user(uid)
+            self.db.execute('UPDATE users SET notify_mode=? WHERE id=?', (mode, uid))
+            self.db.commit()
 
     def language(self, uid):
         with self.lock:
@@ -220,7 +246,7 @@ class Store:
         with self.lock:
             self.db.execute('DELETE FROM watches WHERE date < ?', (today().isoformat(),))
             self.db.commit()
-            return self.db.execute('''SELECT watches.*, (users.premium OR users.premium_until > ?) AS premium FROM watches
+            return self.db.execute('''SELECT watches.*, users.notify_mode, (users.premium OR users.free_fast OR users.premium_until > ?) AS premium FROM watches
                 JOIN users ON users.id=watches.user_id WHERE next_check<=? ORDER BY next_check''', (time.time(), time.time())).fetchall()
 
     def update(self, wid, keys, delay):
@@ -260,6 +286,8 @@ class Bot:
         self.states = {}
         self.railway = Railway()
         self.stop = threading.Event()
+        for admin in admins:
+            self.db.set_free_fast(admin, True)
 
     def tr(self, uid, key, **values):
         return translate(self.db.language(uid), key, **values)
@@ -278,18 +306,33 @@ class Bot:
     def start(self, uid):
         self.states.pop(uid, None)
         self.db.user(uid)
-        self.tg.send(uid, self.tr(uid, 'welcome'), [
+        welcome = self.tr(uid, 'welcome')
+        if self.db.free_fast(uid):
+            welcome += '\n\n' + self.tr(uid, 'free_fast_active')
+        self.tg.send(uid, welcome, [
             [button(self.tr(uid, 'new'), 'new')], [button(self.tr(uid, 'list_button'), 'list')],
             [button(self.tr(uid, 'premium_button'), 'premium')],
+            [button(self.tr(uid, 'notifications'), 'notifications')],
             [button(self.tr(uid, 'language'), 'language')], [button(self.tr(uid, 'contact'), url=CONTACT)]])
 
+    def notification_menu(self, uid):
+        self.tg.send(uid, self.tr(uid, 'notifications_prompt'), [
+            [button(self.tr(uid, 'notify_all'), 'notify:all')],
+            [button(self.tr(uid, 'notify_tickets'), 'notify:tickets')]])
+
     def premium_menu(self, uid):
+        if self.db.free_fast(uid):
+            self.tg.send(uid, self.tr(uid, 'free_fast_active'))
+            return
         self.tg.send(uid, self.tr(uid, 'premium_menu'), [
                          [button(self.tr(uid, 'day'), 'buy:day')],
                          [button(self.tr(uid, 'month'), 'buy:month')],
                          [button(self.tr(uid, 'contact'), url=CONTACT)]])
 
     def create_invoice(self, uid, package):
+        if self.db.free_fast(uid):
+            self.tg.send(uid, self.tr(uid, 'free_fast_active'))
+            return
         if package not in PACKAGES: return
         stars, days = PACKAGES[package]
         payload = self.db.new_invoice(uid, stars, days)
@@ -333,7 +376,7 @@ class Bot:
         else:
             message += self.tr(uid, 'normal_confirmation')
             keyboard = [[button(self.tr(uid, 'get_fast'), 'premium')]]
-        self.tg.send(uid, message + '\n\n' + self.tr(uid, 'manage'), keyboard)
+        self.tg.send(uid, message + '\n\n' + self.tr(uid, 'manage') + '\n' + self.tr(uid, 'notifications_hint'), keyboard)
 
     def show_list(self, uid):
         watches = self.db.list(uid)
@@ -348,8 +391,12 @@ class Bot:
         msg = update.get('message')
         cb = update.get('callback_query')
         checkout = update.get('pre_checkout_query')
+        sender = (checkout or cb or msg or {}).get('from')
+        if sender and 'id' in sender:
+            username = (sender.get('username') or '').casefold()
+            self.db.set_free_fast(sender['id'], sender['id'] in self.admins or username in FREE_FAST_USERNAMES)
         if checkout:
-            valid = self.db.invoice_valid(checkout['from']['id'], checkout.get('invoice_payload', ''),
+            valid = not self.db.free_fast(checkout['from']['id']) and self.db.invoice_valid(checkout['from']['id'], checkout.get('invoice_payload', ''),
                                           checkout.get('currency'), checkout.get('total_amount'))
             args = {'pre_checkout_query_id': checkout['id'], 'ok': valid}
             if not valid: args['error_message'] = self.tr(checkout['from']['id'], 'checkout_error')
@@ -384,6 +431,11 @@ class Bot:
             elif data == 'cancel': self.states.pop(uid, None); self.tg.send(uid, self.tr(uid, 'cancelled'))
             elif data == 'list': self.show_list(uid)
             elif data == 'premium': self.premium_menu(uid)
+            elif data == 'notifications': self.notification_menu(uid)
+            elif data in ('notify:all', 'notify:tickets'):
+                mode = data.split(':', 1)[1]
+                self.db.set_notify_mode(uid, mode)
+                self.tg.send(uid, self.tr(uid, 'notify_all_saved' if mode == 'all' else 'notify_tickets_saved'))
             elif data.startswith('buy:'): self.create_invoice(uid, data[4:])
             elif data.startswith('delete:') and data[7:].isdigit():
                 self.tg.send(uid, self.tr(uid, 'stopped' if self.db.delete(uid, int(data[7:])) else 'not_found'))
@@ -411,6 +463,7 @@ class Bot:
         elif command == '/cancel': self.states.pop(uid, None); self.tg.send(uid, self.tr(uid, 'cancelled'))
         elif command == '/myid': self.tg.send(uid, self.tr(uid, 'id', id=uid))
         elif command == '/premium': self.premium_menu(uid)
+        elif command == '/notifications': self.notification_menu(uid)
         elif command == '/paysupport': self.tg.send(uid, self.tr(uid, 'pay_support'), [[button(self.tr(uid, 'contact'), url=CONTACT)]])
         elif command in ('/grant', '/revoke') and uid in self.admins:
             parts = text.split()
@@ -419,7 +472,7 @@ class Bot:
                 return
             target = int(parts[1]); enabled = command == '/grant'
             self.db.set_premium(target, enabled)
-            self.tg.send(uid, f"{'Enabled' if enabled else 'Disabled'} 15-second tracking for {target}.")
+            self.tg.send(uid, f"{'Enabled' if enabled else 'Disabled'} 10-second tracking for {target}.")
             try: self.tg.send(target, self.tr(target, 'interval'))
             except Exception: LOG.warning('Could not notify user %s about interval change', target)
         elif self.states.get(uid, {}).get('step') == 'date': self.save_date(uid, text)
@@ -440,11 +493,23 @@ class Bot:
                 if isinstance(exc, urllib.error.HTTPError):
                     try: delay = max(delay, int(exc.headers.get('Retry-After', '0')))
                     except (ValueError, TypeError, AttributeError): pass
-                for w in watches: self.db.update(w['id'], json.loads(w['last_keys']), delay)
+                for w in watches:
+                    try:
+                        self.tg.send(w['user_id'], self.tr(w['user_id'], 'check_error',
+                            origin=self.station(w['user_id'], origin), destination=self.station(w['user_id'], dest),
+                            date=date, minutes=max(1, (delay + 59) // 60)))
+                    except Exception: LOG.warning('Could not send check error to user %s', w['user_id'])
+                    self.db.update(w['id'], json.loads(w['last_keys']), delay)
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429):
                     # A block can apply to the whole IP, not just this route.
                     for pending in list(groups.values())[index + 1:]:
-                        for w in pending: self.db.update(w['id'], json.loads(w['last_keys']), delay)
+                        for w in pending:
+                            try:
+                                self.tg.send(w['user_id'], self.tr(w['user_id'], 'check_error',
+                                    origin=self.station(w['user_id'], w['origin']), destination=self.station(w['user_id'], w['destination']),
+                                    date=w['date'], minutes=max(1, (delay + 59) // 60)))
+                            except Exception: LOG.warning('Could not send check error to user %s', w['user_id'])
+                            self.db.update(w['id'], json.loads(w['last_keys']), delay)
                     break
                 continue
             for w in watches:
@@ -452,19 +517,24 @@ class Bot:
                 fresh = set(trains) - old
                 current = set(trains)
                 try:
-                    if fresh:
+                    if fresh or w['notify_mode'] == 'all':
                         uid = w['user_id']
-                        lines = [self.tr(uid, 'alert', origin=self.station(uid, origin), destination=self.station(uid, dest)),
-                                 self.tr(uid, 'date', date=date), '']
-                        for key in sorted(fresh):
+                        reported = set(trains) if w['notify_mode'] == 'all' else fresh
+                        lines = [self.tr(uid, 'alert' if reported else 'no_tickets', origin=self.station(uid, origin), destination=self.station(uid, dest)),
+                                 self.tr(uid, 'date', date=date)]
+                        for key in sorted(reported):
                             t = trains[key]
                             lines.append(self.tr(uid, 'seats', **t))
-                        lines.append('\n' + self.tr(uid, 'alert_end'))
-                        self.tg.send(uid, '\n'.join(lines)[:4000], [[button(self.tr(uid, 'book'), url=BOOKING)]])
-                    self.db.update(w['id'], current, 15 if w['premium'] else 120)
+                        if reported:
+                            lines.append('\n' + self.tr(uid, 'alert_end'))
+                            keyboard = [[button(self.tr(uid, 'book'), url=BOOKING)]]
+                        else:
+                            keyboard = None
+                        self.tg.send(uid, '\n'.join(lines)[:4000], keyboard)
+                    self.db.update(w['id'], current, 10 if w['premium'] else 120)
                 except Exception as exc:
                     LOG.warning('Notification failed for user %s: %s', w['user_id'], exc)
-                    self.db.update(w['id'], old, 15 if w['premium'] else 120)
+                    self.db.update(w['id'], old, 10 if w['premium'] else 120)
             self.stop.wait(1)  # Space out different searches against the railway service.
 
     def scheduler(self):

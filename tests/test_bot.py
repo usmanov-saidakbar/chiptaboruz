@@ -45,7 +45,9 @@ class BotTests(unittest.TestCase):
         self.assertTrue(self.store.delete(10, wid))
 
     def test_deduped_search_and_alert_on_new_availability(self):
-        for uid in (10, 11): self.store.add(uid, '2900000', '2900700', self.date)
+        for uid in (10, 11):
+            self.store.add(uid, '2900000', '2900700', self.date)
+            self.store.set_notify_mode(uid, 'tickets')
         seats = available_trains(response([train()]))
         self.bot.railway.search.return_value = seats
         self.bot.check_due()
@@ -71,7 +73,42 @@ class BotTests(unittest.TestCase):
         watch = self.store.list(10)[0]
         self.assertEqual(json.loads(watch['last_keys']), ['old'])
         self.assertGreater(watch['next_check'], 0)
-        self.tg.send.assert_not_called()
+        self.assertIn('Could not check', self.tg.send.call_args.args[1])
+
+    def test_notification_modes_and_errors(self):
+        for uid in (10, 11):
+            self.store.add(uid, '2900000', '2900700', self.date)
+        self.store.set_notify_mode(11, 'tickets')
+        self.bot.railway.search.return_value = {}
+        self.bot.check_due()
+        self.assertEqual(self.tg.send.call_count, 1)
+        self.assertIn('No tickets found', self.tg.send.call_args.args[1])
+        for uid in (10, 11): self.store.update(self.store.list(uid)[0]['id'], [], 0)
+        self.bot.railway.search.side_effect = RuntimeError('site unavailable')
+        self.bot.check_due()
+        self.assertEqual(self.tg.send.call_count, 3)
+        self.assertTrue(all('Could not check' in call.args[1] for call in self.tg.send.call_args_list[1:]))
+
+    def test_named_users_and_admin_receive_free_fast_access(self):
+        def message(uid, username):
+            return {'message': {'chat': {'type': 'private'}, 'from': {'id': uid, 'username': username}, 'text': '/start'}}
+        self.bot.handle(message(10, 'DoksBroo'))
+        self.bot.handle(message(11, 'usmanov_saidakbar'))
+        self.bot.handle(message(12, 'someone_else'))
+        self.assertTrue(self.store.free_fast(1))
+        self.assertTrue(self.store.free_fast(10))
+        self.assertTrue(self.store.free_fast(11))
+        self.assertFalse(self.store.free_fast(12))
+        self.bot.create_invoice(10, 'day')
+        self.assertIn('free 10-second', self.tg.send.call_args.args[1])
+        self.store.add(10, '2900000', '2900700', self.date)
+        self.bot.railway.search.return_value = {}
+        self.bot.check_due()
+        delay = self.store.list(10)[0]['next_check'] - time.time()
+        self.assertGreater(delay, 8)
+        self.assertLessEqual(delay, 10)
+        self.bot.handle(message(10, 'new_username'))
+        self.assertFalse(self.store.free_fast(10))
 
     def test_only_admin_can_grant_premium(self):
         def message(uid, text):
