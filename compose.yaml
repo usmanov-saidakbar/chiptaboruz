@@ -1,0 +1,12 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN}
+      ADMIN_USER_IDS: ${ADMIN_USER_IDS:-}
+      TELEGRAM_TEST_MODE: ${TELEGRAM_TEST_MODE:-0}
+    volumes:
+      - ticket-data:/data
+volumes:
+  ticket-data:
