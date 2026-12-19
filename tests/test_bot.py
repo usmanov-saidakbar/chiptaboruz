@@ -5,7 +5,7 @@ from datetime import timedelta
 from unittest.mock import Mock
 from string import Formatter
 
-from bot import Bot, Store, available_trains, parse_date, today
+from bot import Bot, Lane, Store, available_trains, parse_date, today
 from i18n import TEXT
 
 
@@ -23,10 +23,15 @@ class BotTests(unittest.TestCase):
         self.store = Store(':memory:')
         self.tg = Mock()
         self.bot = Bot(self.store, self.tg, {1})
-        self.bot.railway = Mock()
+        self.railway = Mock()
+        self.bot.lanes = [Lane('direct', self.railway, 0)]  # unlimited budget for these tests
         self.bot.stop = Mock()
         self.bot.stop.is_set.return_value = False
         self.date = (today() + timedelta(days=1)).isoformat()
+
+    def check(self):
+        self.bot.results.clear()
+        self.bot.check_due()
 
     def test_parse_date_and_api_data(self):
         d = today() + timedelta(days=2)
@@ -49,27 +54,27 @@ class BotTests(unittest.TestCase):
             self.store.add(uid, '2900000', '2900700', self.date)
             self.store.set_notify_mode(uid, 'tickets')
         seats = available_trains(response([train()]))
-        self.bot.railway.search.return_value = seats
-        self.bot.check_due()
-        self.bot.railway.search.assert_called_once()
+        self.railway.search.return_value = seats
+        self.check()
+        self.railway.search.assert_called_once()
         self.assertEqual(self.tg.send.call_count, 2)
         for uid in (10, 11): self.store.update(self.store.list(uid)[0]['id'], seats, 0)
-        self.bot.check_due()
+        self.check()
         self.assertEqual(self.tg.send.call_count, 2)
-        self.bot.railway.search.return_value = {}
+        self.railway.search.return_value = {}
         for uid in (10, 11): self.store.update(self.store.list(uid)[0]['id'], seats, 0)
-        self.bot.check_due()
+        self.check()
         for uid in (10, 11): self.store.update(self.store.list(uid)[0]['id'], [], 0)
-        self.bot.railway.search.return_value = seats
-        self.bot.check_due()
+        self.railway.search.return_value = seats
+        self.check()
         self.assertEqual(self.tg.send.call_count, 4)
 
     def test_failure_preserves_keys_and_retries(self):
         self.store.add(10, '2900000', '2900700', self.date)
         wid = self.store.list(10)[0]['id']
         self.store.update(wid, ['old'], 0)
-        self.bot.railway.search.side_effect = RuntimeError('unavailable')
-        self.bot.check_due()
+        self.railway.search.side_effect = RuntimeError('unavailable')
+        self.check()
         watch = self.store.list(10)[0]
         self.assertEqual(json.loads(watch['last_keys']), ['old'])
         self.assertGreater(watch['next_check'], 0)
@@ -79,13 +84,13 @@ class BotTests(unittest.TestCase):
         for uid in (10, 11):
             self.store.add(uid, '2900000', '2900700', self.date)
         self.store.set_notify_mode(11, 'tickets')
-        self.bot.railway.search.return_value = {}
-        self.bot.check_due()
+        self.railway.search.return_value = {}
+        self.check()
         self.assertEqual(self.tg.send.call_count, 1)
         self.assertIn('No tickets found', self.tg.send.call_args.args[1])
         for uid in (10, 11): self.store.update(self.store.list(uid)[0]['id'], [], 0)
-        self.bot.railway.search.side_effect = RuntimeError('site unavailable')
-        self.bot.check_due()
+        self.railway.search.side_effect = RuntimeError('site unavailable')
+        self.check()
         self.assertEqual(self.tg.send.call_count, 3)
         self.assertTrue(all('Could not check' in call.args[1] for call in self.tg.send.call_args_list[1:]))
 
@@ -100,13 +105,13 @@ class BotTests(unittest.TestCase):
         self.assertTrue(self.store.free_fast(11))
         self.assertFalse(self.store.free_fast(12))
         self.bot.create_invoice(10, 'day')
-        self.assertIn('free 10-second', self.tg.send.call_args.args[1])
+        self.assertIn(f'free {self.bot.fast_interval}-second', self.tg.send.call_args.args[1])
         self.store.add(10, '2900000', '2900700', self.date)
-        self.bot.railway.search.return_value = {}
-        self.bot.check_due()
+        self.railway.search.return_value = {}
+        self.check()
         delay = self.store.list(10)[0]['next_check'] - time.time()
-        self.assertGreater(delay, 8)
-        self.assertLessEqual(delay, 10)
+        self.assertGreater(delay, self.bot.fast_interval - 2)
+        self.assertLessEqual(delay, self.bot.fast_interval)
         self.bot.handle(message(10, 'new_username'))
         self.assertFalse(self.store.free_fast(10))
 
@@ -122,9 +127,9 @@ class BotTests(unittest.TestCase):
 
     def test_failed_send_does_not_consume_alert(self):
         self.store.add(10, '2900000', '2900700', self.date)
-        self.bot.railway.search.return_value = available_trains(response([train()]))
+        self.railway.search.return_value = available_trains(response([train()]))
         self.tg.send.side_effect = RuntimeError('delivery failed')
-        self.bot.check_due()
+        self.check()
         self.assertEqual(json.loads(self.store.list(10)[0]['last_keys']), [])
 
     def test_payment_validation_and_idempotent_extensions(self):
